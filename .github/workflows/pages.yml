@@ -119,7 +119,34 @@ jobs:
           def adapt_browser_checks(checks, origin):
               # Keep requests to the site on the network; only simulate third-party servers.
               external = re.compile(r"^(?!" + re.escape(origin) + r"(?:/|$))https?://")
-              helper = """
+              original_touch = '''    page.locator(".vl-close").tap()
+              image.tap()
+              assert page.url.endswith("/imprints/pages/f1r.html#compare")'''
+              checked_touch = '''    destination = document_url("imprints/pages/f1r.html") + "#compare"
+              expect(page.locator(".fp-imprint .fp-frame")).to_have_js_property("href", destination)
+              page.locator(".vl-close").tap()
+              expect(page.locator(".vl-dock")).to_be_hidden()
+              expect(page.locator(".vl-toggle")).to_have_attribute("aria-pressed", "false")
+              image.tap()
+              expect(page).to_have_url(destination, timeout=10000)
+              expect(page.locator("#compare")).to_be_visible()
+              print(f"{LANG}: touch navigation to {destination} verified", flush=True)'''
+              helper = r"""
+          def report_main():
+              import os
+              import traceback
+
+              try:
+                  main()
+              except (Exception, SystemExit) as exc:
+                  summary = os.environ.get("GITHUB_STEP_SUMMARY")
+                  if summary and not (isinstance(exc, SystemExit) and exc.code in (0, None)):
+                      with open(summary, "a", encoding="utf-8") as out:
+                          print(f"## {LANG.upper()} browser check failed\n", file=out)
+                          for line in traceback.format_exc().splitlines():
+                              print("    " + line, file=out)
+                  raise
+
           def saved_bytes(download):
               reason = download.failure()
               if reason:
@@ -138,6 +165,8 @@ jobs:
                       ('\ndef main():', '\n' + helper + '\ndef main():', 1),
                       ('save.value.path().read_bytes()', 'saved_bytes(save.value)', 3),
                       ('download.value.path().read_bytes()', 'saved_bytes(download.value)', 1),
+                      (original_touch, checked_touch, 1),
+                      ('if __name__ == "__main__":\n    main()', 'if __name__ == "__main__":\n    report_main()', 1),
                   )
                   for before, after, count in changes:
                       if source.count(before) != count:
@@ -153,6 +182,13 @@ jobs:
               errors = set()
 
               class StaticFiles(SimpleHTTPRequestHandler):
+                  def copyfile(self, source, outputfile):
+                      try:
+                          super().copyfile(source, outputfile)
+                      except (BrokenPipeError, ConnectionResetError):
+                          # The browser can leave a page while the server is still sending its response.
+                          return
+
                   def log_message(self, fmt, *args):
                       pass
 
