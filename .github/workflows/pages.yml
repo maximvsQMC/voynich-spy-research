@@ -1,0 +1,123 @@
+name: Publish Voynich Spy in English and Russian
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: voynich-lab-site-en-ru
+  RELEASE_ASSET: Voynich-Spy-Bilingual-EN-RU.zip
+  RELEASE_SHA256: '108c0db488eb865b22af429603269f9fc7acac2340d87d2ca861aeead2798dcd'
+
+jobs:
+  fetch:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      # GitHub requires push access to list saved draft releases.
+      contents: write
+    steps:
+      - name: Find the uploaded ZIP in the published or draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          api="repos/$GITHUB_REPOSITORY/releases"
+          id=$(gh api --paginate --slurp "$api?per_page=100" |
+            jq -er --arg tag "$RELEASE_TAG" --arg name "$RELEASE_ASSET" '
+              [.[][]] as $releases
+              | [$releases[] | select(.tag_name == $tag)] as $tagged
+              | if ($tagged | length) > 0 then $tagged else
+                  [$releases[] | select(.draft and
+                    ((.tag_name // "") | . == "" or startswith("untagged-")))]
+                end
+              | [.[] | .assets[] | select(.name == $name and .state == "uploaded") | .id]
+              | if length == 1 then .[0]
+                elif length == 0 then error("Missing uploaded " + $name + ". Check the " + $tag + " release or saved draft.")
+                else error("Several matching assets found. Give one draft the tag " + $tag + ".")
+                end')
+          archive="$RUNNER_TEMP/$RELEASE_ASSET"
+          gh api -H 'Accept: application/octet-stream' "$api/assets/$id" > "$archive"
+          printf '%s  %s\n' "$RELEASE_SHA256" "$archive" | sha256sum --check --strict
+
+      - name: Pass the verified ZIP to the read-only packaging job
+        uses: actions/upload-artifact@v7
+        with:
+          name: bilingual-release-input
+          path: ${{ runner.temp }}/${{ env.RELEASE_ASSET }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+
+  package:
+    needs: fetch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - name: Read the public Pages address
+        id: pages
+        uses: actions/configure-pages@v6
+
+      - name: Receive the verified ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: bilingual-release-input
+          path: ${{ runner.temp }}
+
+      - name: Verify the archive and restore the site
+        env:
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+          WORKER_MCP_URL: ${{ vars.WORKER_MCP_URL }}
+          WORKER_RU_MCP_URL: ${{ vars.WORKER_RU_MCP_URL }}
+        run: |
+          archive="$RUNNER_TEMP/$RELEASE_ASSET"
+          printf '%s  %s\n' "$RELEASE_SHA256" "$archive" | sha256sum --check --strict
+          mkdir _site
+          unzip -q "$archive" -d _site
+          mv _site/_release_checks "$RUNNER_TEMP/release-checks"
+          python3 "$RUNNER_TEMP/release-checks/restore.py" "$GITHUB_WORKSPACE/_site"
+          test -s _site/index.html
+          test -s _site/ru/index.html
+
+      - name: Install the release checks and Chromium
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pages-venv"
+          python="$RUNNER_TEMP/pages-venv/bin/python"
+          "$python" -m pip install -r "$RUNNER_TEMP/release-checks/requirements.txt"
+          "$python" -m playwright install --with-deps chromium
+
+      - name: Verify both editions and their mobile and desktop layouts
+        env:
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+          WORKER_MCP_URL: ${{ vars.WORKER_MCP_URL }}
+          WORKER_RU_MCP_URL: ${{ vars.WORKER_RU_MCP_URL }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          "$RUNNER_TEMP/pages-venv/bin/python" "$RUNNER_TEMP/release-checks/verify.py" "$GITHUB_WORKSPACE/_site"
+
+      - name: Upload the checked static site
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+          include-hidden-files: true
+
+  deploy:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
