@@ -1,6 +1,9 @@
 name: Publish Voynich Spy in English and Russian
 
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/pages.yml']
   workflow_dispatch:
 
 permissions: {}
@@ -100,7 +103,91 @@ jobs:
           WORKER_RU_MCP_URL: ${{ vars.WORKER_RU_MCP_URL }}
           PYTHONUNBUFFERED: '1'
         run: |
-          "$RUNNER_TEMP/pages-venv/bin/python" "$RUNNER_TEMP/release-checks/verify.py" "$GITHUB_WORKSPACE/_site"
+          "$RUNNER_TEMP/pages-venv/bin/python" - "$RUNNER_TEMP/release-checks" "$GITHUB_WORKSPACE/_site" <<'PY'
+          """Run the pinned release checks against a real, project-mounted static site."""
+          from functools import partial
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from threading import Thread
+
+          def adapt_browser_checks(checks, origin):
+              # Keep requests to the site on the network; only simulate third-party servers.
+              external = re.compile(r"^(?!" + re.escape(origin) + r"(?:/|$))https?://")
+              helper = """
+          def saved_bytes(download):
+              reason = download.failure()
+              if reason:
+                  raise AssertionError(f"{LANG} download failed: {download.suggested_filename}, {download.url}: {reason}")
+              return download.path().read_bytes()
+
+          """
+              for lang in ("en", "ru"):
+                  script = checks / f"responsive-{lang}.py"
+                  source = script.read_text()
+                  changes = (
+                      ('ORIGIN = "https://pages-check.invalid"',
+                       f"ORIGIN = {origin!r}\nEXTERNAL_URL = re.compile({external.pattern!r})", 1),
+                      ('context.route("**/*", handler(root, errors))',
+                       'context.route(EXTERNAL_URL, handler(root, errors))', 3),
+                      ('\ndef main():', '\n' + helper + '\ndef main():', 1),
+                      ('save.value.path().read_bytes()', 'saved_bytes(save.value)', 3),
+                      ('download.value.path().read_bytes()', 'saved_bytes(download.value)', 1),
+                  )
+                  for before, after, count in changes:
+                      if source.count(before) != count:
+                          raise ValueError(f"{script.name}: unexpected release harness near {before!r}")
+                      source = source.replace(before, after)
+                  script.write_text(source)
+
+          def main():
+              release_checks, site = (Path(arg).resolve() for arg in sys.argv[1:])
+              sys.path.insert(0, str(release_checks))
+              from edition_routes import MOUNT
+
+              errors = set()
+
+              class StaticFiles(SimpleHTTPRequestHandler):
+                  def log_message(self, fmt, *args):
+                      pass
+
+                  def log_request(self, code="-", size="-"):
+                      if isinstance(code, int) and code >= 400:
+                          if self.path != "/favicon.ico":
+                              errors.add(f"HTTP {code} {self.path}")
+
+              with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
+                  work = Path(folder)
+                  web = work / "www"
+                  web.mkdir()
+                  (web / MOUNT.strip("/")).symlink_to(site, target_is_directory=True)
+                  checks = work / "checks"
+                  shutil.copytree(release_checks, checks)
+                  handler = partial(StaticFiles, directory=web)
+                  with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+                      origin = f"http://127.0.0.1:{server.server_port}"
+                      adapt_browser_checks(checks, origin)
+                      thread = Thread(target=server.serve_forever, daemon=True)
+                      thread.start()
+                      try:
+                          print(f"Testing browser downloads and layouts at {origin}{MOUNT}", flush=True)
+                          subprocess.run([sys.executable, checks / "verify.py", site], check=True)
+                      finally:
+                          server.shutdown()
+                          thread.join()
+                          if errors:
+                              print("\n".join(sorted(errors)[:30]), file=sys.stderr)
+                  if errors:
+                      raise SystemExit(f"{len(errors)} static HTTP requests failed")
+
+          if __name__ == "__main__":
+              main()
+          PY
 
       - name: Upload the checked static site
         uses: actions/upload-pages-artifact@v5
