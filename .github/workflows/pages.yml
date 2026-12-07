@@ -116,6 +116,47 @@ jobs:
           import tempfile
           from threading import Thread
 
+          def adapt_crop_geometry(checks):
+              layout = checks / "layout.py"
+              source = layout.read_text()
+              before = '''        const rect = frame.getBoundingClientRect();'''
+              after = '''        let rect = frame.getBoundingClientRect();
+                  if (element.matches(".la-context a.la-window > img")) {
+                      // A whole scan is positioned behind this window to show one part of a line.
+                      const crop = element.parentElement;
+                      const clip = getComputedStyle(crop);
+                      const scan = rect;
+                      rect = crop.getBoundingClientRect();
+                      if (![clip.overflowX, clip.overflowY].every(value => ["hidden", "clip"].includes(value))) {
+                          problems.push("unclipped manuscript scan: " + describe(element, rect));
+                      }
+                      if (!rect.width || !rect.height || scan.left > rect.left + 1 ||
+                          scan.top > rect.top + 1 || scan.right < rect.right - 1 ||
+                          scan.bottom < rect.bottom - 1) {
+                          problems.push("scan does not fill the crop window: " + describe(element, rect));
+                      }
+                  }'''
+              if source.count(before) != 1:
+                  raise ValueError("Unexpected release layout.py: missing or ambiguous frame measurement")
+              layout.write_text(source.replace(before, after))
+
+          def collect_both_browser_results(checks):
+              verify = checks / "verify.py"
+              source = verify.read_text()
+              before = '''        print(f"Running {lang} browser tests", flush=True)
+                  subprocess.run([sys.executable, CHECKS / f"responsive-{lang}.py", root], check=True)'''
+              loop = '    for lang, root in (("en", site), ("ru", site / "ru")):\n'
+              after = '''    failed = []
+          ''' + loop + '''        print(f"Running {lang} browser tests", flush=True)
+                  result = subprocess.run([sys.executable, CHECKS / f"responsive-{lang}.py", root])
+                  if result.returncode:
+                      failed.append(lang)
+              if failed:
+                  raise SystemExit("Browser checks failed: " + ", ".join(failed))'''
+              if source.count(loop + before) != 1:
+                  raise ValueError("Unexpected release verify.py: browser suites differ")
+              verify.write_text(source.replace(loop + before, after))
+
           def adapt_browser_checks(checks, origin):
               # Keep requests to the site on the network; only simulate third-party servers.
               external = re.compile(r"^(?!" + re.escape(origin) + r"(?:/|$))https?://")
@@ -158,6 +199,7 @@ jobs:
                   script = checks / f"responsive-{lang}.py"
                   source = script.read_text()
                   changes = (
+                      ('"alphabet/comparison.html",\n', '"alphabet/comparison.html", "alphabet/ligatures.html",\n', 1),
                       ('ORIGIN = "https://pages-check.invalid"',
                        f"ORIGIN = {origin!r}\nEXTERNAL_URL = re.compile({external.pattern!r})", 1),
                       ('context.route("**/*", handler(root, errors))',
@@ -207,6 +249,8 @@ jobs:
                   handler = partial(StaticFiles, directory=web)
                   with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
                       origin = f"http://127.0.0.1:{server.server_port}"
+                      adapt_crop_geometry(checks)
+                      collect_both_browser_results(checks)
                       adapt_browser_checks(checks, origin)
                       thread = Thread(target=server.serve_forever, daemon=True)
                       thread.start()
